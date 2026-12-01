@@ -1,94 +1,351 @@
-name: Build and test UPM packages for platforms, all branches except main
+name: Build and test UPM package
 
 on:
   pull_request:
-    branches-ignore:    
-      - 'main'
-  # Ignore PRs targeting main
-
-  # Allows you to run this workflow manually from the Actions tab
+  schedule:
+    # Weekly run on development, to catch breaks from new Unity releases between pull requests
+    - cron: '0 5 * * 1'
   workflow_dispatch:
+    inputs:
+      pull-request:
+        description: Number of a pull request to test, such as one from a fork. Review its changes first, because the run has the Unity licence secrets. Leave empty to test the selected branch.
+        required: false
+        type: string
+        default: ''
 
 concurrency:
-  group: ${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || inputs.pull-request || github.ref }}
   cancel-in-progress: true
 
-# Ensure default token scopes and inherit org-level secrets via env mapping
 permissions:
-  contents: write
-  packages: read
-
-env:
-  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-  GIT_PAT: ${{ secrets.GIT_PAT }}
+  contents: read
 
 jobs:
-  test-unity-build:
-    name: Test Unity UPM Build (${{ matrix.os }}, Unity ${{ matrix.unity-version }})
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run-unity: ${{ steps.plan.outputs.run-unity }}
+      ref: ${{ steps.plan.outputs.ref }}
+      pr-number: ${{ steps.plan.outputs.pr-number }}
+      unity-versions: ${{ steps.streams.outputs.unity-versions }}
+    steps:
+      - name: Decide what to test
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          DISPATCH_PR: ${{ inputs.pull-request }}
+          HAS_UNITY_SECRETS: ${{ secrets.UNITY_USER != '' && secrets.UNITY_ACC != '' }}
+        run: |
+          set -euo pipefail
+          run_unity=true
+          ref=""
+          pr_number=""
+
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+            run_unity=false
+            echo "::warning title=Not tested in Unity::This pull request comes from a fork, so GitHub does not give it the Unity licence secrets. A maintainer can review it, then run this workflow from the Actions tab with pull-request set to ${{ github.event.pull_request.number }}."
+          elif [ "$HAS_UNITY_SECRETS" != "true" ]; then
+            echo "::error title=Unity licence secrets missing::UNITY_USER and UNITY_ACC are not available to this run. Add them as repository or organisation Actions secrets. Dependabot runs need them in the Dependabot secrets too."
+            exit 1
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$DISPATCH_PR" ]; then
+            if ! [[ "$DISPATCH_PR" =~ ^[0-9]+$ ]]; then
+              echo "::error::pull-request must be a pull request number, not '$DISPATCH_PR'"
+              exit 1
+            fi
+            state=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$DISPATCH_PR" --jq .state)
+            if [ "$state" != "open" ]; then
+              echo "::error::Pull request #$DISPATCH_PR is $state. Only open pull requests can be tested."
+              exit 1
+            fi
+            ref=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$DISPATCH_PR" --jq .head.sha)
+            pr_number="$DISPATCH_PR"
+            echo "Testing pull request #$pr_number at $ref"
+          elif [ "$EVENT_NAME" = "schedule" ]; then
+            ref=development
+          fi
+
+          {
+            echo "run-unity=$run_unity"
+            echo "ref=$ref"
+            echo "pr-number=$pr_number"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out package.json
+        if: steps.plan.outputs.run-unity == 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.plan.outputs.ref }}
+          sparse-checkout: package.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Pick Unity streams
+        id: streams
+        shell: bash
+        env:
+          RUN_UNITY: ${{ steps.plan.outputs.run-unity }}
+          # Every Unity stream to test, oldest first. unity-setup resolves each one to its newest release.
+          # 6000.7 is in beta and 7000.0 is in alpha. Streams older than the "unity" field in package.json are dropped.
+          UNITY_STREAMS: >-
+            ["6000.0.x", "6000.1.x", "6000.2.x", "6000.3.x", "6000.4.x", "6000.5.x", "6000.6.x", "6000.7.x", "7000.0.x"]
+        run: |
+          set -euo pipefail
+          floor=6000.0
+          if [ "$RUN_UNITY" = "true" ]; then
+            floor=$(jq -r '.unity // "6000.0"' package.json)
+          fi
+          versions=$(jq -cn --arg floor "$floor" --argjson all "$UNITY_STREAMS" '($floor | split(".")[0:2] | map(tonumber)) as $min | $all | map(select((split(".")[0:2] | map(tonumber)) >= $min))')
+          if [ "$versions" = "[]" ]; then
+            echo "::error::No stream in UNITY_STREAMS is at or above the package minimum, Unity $floor. Add newer streams."
+            exit 1
+          fi
+          echo "Package minimum is Unity $floor. Testing $versions"
+          echo "unity-versions=$versions" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Unity ${{ matrix.unity-version }} on ${{ matrix.os }}
+    needs: plan
+    if: needs.plan.outputs.run-unity == 'true'
     runs-on: ${{ matrix.os }}
-    if: always()
+    timeout-minutes: 90
+    # Alpha legs are an early warning. They show a failure but do not fail the run.
+    continue-on-error: ${{ matrix.allow-failure == true }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        unity-version:
-          - '6000.0.x'
-          - '6000.1'
-          - '6000.2'
-          - '6000.3'
-          - '6000.5'
-          - '6000.6'
-          - '6000.7'
+        unity-version: ${{ fromJSON(needs.plan.outputs.unity-versions) }}
         include:
           - os: ubuntu-latest
-            build-targets: StandaloneLinux64, Android
+            build-targets: StandaloneLinux64, WebGL
+            desktop-target: StandaloneLinux64
+            extra-target: WebGL
           - os: windows-latest
             build-targets: StandaloneWindows64, Android
+            desktop-target: StandaloneWindows64
+            extra-target: Android
           - os: macos-latest
             build-targets: StandaloneOSX, iOS
+            desktop-target: StandaloneOSX
+            extra-target: iOS
+          - unity-version: '7000.0.x'
+            allow-failure: true
     steps:
-      - uses: buildalon/unity-setup@v2
+      - name: Install Unity
+        uses: buildalon/unity-setup@v3
         id: unity-setup
         with:
-          version-file: "None"
-          unity-version: ${{ matrix.unity-version }} # overrides version in version-file
+          version-file: None
+          unity-version: ${{ matrix.unity-version }}
           build-targets: ${{ matrix.build-targets }}
+          channels: f,b,a
 
-      - name: Inspect Unity setup outputs
-        shell: pwsh
-        run: |
-          echo "Step Outputs:"
-          echo "steps.unity-setup.unity-hub-path: '${{ steps.unity-setup.outputs.unity-hub-path }}'"
-          echo "steps.unity-setup.unity-editors: '${{ steps.unity-setup.outputs.unity-editors }}'"
-          echo "steps.unity-setup.unity-editor-path: '${{ steps.unity-setup.outputs.unity-editor-path }}'"
-          echo "steps.unity-setup.unity-project-path: '${{ steps.unity-setup.outputs.unity-project-path }}'"
-
-          echo "Environment Variables:"
-          echo "UNITY_HUB_PATH: '$env:UNITY_HUB_PATH'"
-          echo "UNITY_EDITORS: '$env:UNITY_EDITORS'"
-          echo "UNITY_EDITOR_PATH: '$env:UNITY_EDITOR_PATH'"
-          echo "UNITY_PROJECT_PATH: '$env:UNITY_PROJECT_PATH'"
-
-      - uses: buildalon/activate-unity-license@v2
+      - name: Activate Unity licence
+        uses: buildalon/activate-unity-license@v3
         if: runner.environment == 'github-hosted'
         with:
-          license: "Personal" # Choose license type to use [ Personal, Professional, Floating ]
-          username: ${{ secrets.UNITY_USER}}
-          password: ${{ secrets.UNITY_ACC}}
+          license: personal
+          username: ${{ secrets.UNITY_USER }}
+          password: ${{ secrets.UNITY_ACC }}
 
-      - uses: buildalon/create-unity-project@v2
+      - name: Create test project
+        uses: buildalon/create-unity-project@v4
         id: create-unity-project
         with:
           project-name: P
 
-      - name: Setup Unity UPM Build
-        uses: realitycollective/reality-collective-actions/setup-unity-upm-build@v1
+      - name: Check out package
+        uses: actions/checkout@v7
         with:
-          unity-project-path: ${{ steps.create-unity-project.outputs.project-path }}
+          ref: ${{ needs.plan.outputs.ref }}
+          path: P/Packages/upm
+          persist-credentials: false
 
-      - name: Run Unity Build
-        uses: realitycollective/reality-collective-actions/run-unity-multitarget-build@v1
+      - name: Prepare test project
+        id: package
+        shell: pwsh
+        env:
+          PROJECT_PATH: ${{ steps.create-unity-project.outputs.project-path }}
+          EDITOR_PATH: ${{ steps.unity-setup.outputs.unity-editor-path }}
+        run: |
+          $packageDir = Join-Path $env:PROJECT_PATH 'Packages/upm'
+          $manifestPath = Join-Path $env:PROJECT_PATH 'Packages/manifest.json'
+          $package = Get-Content (Join-Path $packageDir 'package.json') -Raw | ConvertFrom-Json
+          $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
+
+          # Find the editor version from its path, for the job summary
+          $unityVersion = if ($env:EDITOR_PATH -match '(\d{4}\.\d+\.\d+[abfpx]\d+)') { $Matches[1] } else { 'unknown' }
+          "### $($package.name) $($package.version) on Unity $unityVersion ($env:RUNNER_OS)" >> $env:GITHUB_STEP_SUMMARY
+
+          # Sort the package test assemblies into EditMode (Editor only) and PlayMode tests
+          $editMode = $false
+          $playMode = $false
+          $testsDir = Join-Path $packageDir 'Tests'
+          if (Test-Path $testsDir) {
+            foreach ($asmdef in Get-ChildItem $testsDir -Recurse -Filter '*.asmdef') {
+              $platforms = @((Get-Content $asmdef.FullName -Raw | ConvertFrom-Json).includePlatforms)
+              if ($platforms.Count -eq 1 -and $platforms[0] -eq 'Editor') { $editMode = $true } else { $playMode = $true }
+            }
+          }
+
+          # Forward slashes, so the path survives argument parsing on Windows
+          $resultsDir = (Join-Path $env:GITHUB_WORKSPACE 'TestResults').Replace('\', '/')
+          "results-dir=$resultsDir" >> $env:GITHUB_OUTPUT
+
+          if ($editMode -or $playMode) {
+            New-Item -ItemType Directory -Force $resultsDir | Out-Null
+
+            # Package tests only compile when the package is listed as testable
+            $manifest | Add-Member -NotePropertyName testables -NotePropertyValue @($package.name) -Force
+
+            # The test framework ships with the editor. Use the editor's own version if the template left it out.
+            if (-not $manifest.dependencies.PSObject.Properties['com.unity.test-framework']) {
+              $editorDir = Split-Path $env:EDITOR_PATH -Parent
+              $candidates = @(
+                (Join-Path $editorDir 'Data/Resources/PackageManager/BuiltInPackages/com.unity.test-framework/package.json'),
+                (Join-Path $editorDir '../Resources/PackageManager/BuiltInPackages/com.unity.test-framework/package.json')
+              )
+              $builtIn = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+              if (-not $builtIn) {
+                Write-Error "The template has no com.unity.test-framework and none was found next to $env:EDITOR_PATH"
+                exit 1
+              }
+              $testFrameworkVersion = (Get-Content $builtIn -Raw | ConvertFrom-Json).version
+              $manifest.dependencies | Add-Member -NotePropertyName 'com.unity.test-framework' -NotePropertyValue $testFrameworkVersion
+              Write-Host "Added com.unity.test-framework $testFrameworkVersion"
+            }
+
+            $manifest | ConvertTo-Json -Depth 10 | Set-Content $manifestPath
+          }
+
+          Write-Host "Package $($package.name) $($package.version), EditMode tests: $editMode, PlayMode tests: $playMode"
+          "editmode=$($editMode.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          "playmode=$($playMode.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+
+      - name: Compile for ${{ matrix.desktop-target }}
+        id: compile-desktop
+        uses: buildalon/unity-action@v4
         with:
-          unity-editor-path: ${{ steps.unity-setup.outputs.unity-editor-path }}
-          unity-project-path: ${{ steps.create-unity-project.outputs.project-path }}
-          build-targets: ${{ matrix.build-targets }}
+          editor-path: ${{ steps.unity-setup.outputs.unity-editor-path }}
+          project-path: ${{ steps.create-unity-project.outputs.project-path }}
+          build-target: ${{ matrix.desktop-target }}
+          log-name: Compile-${{ matrix.desktop-target }}
+          args: -quit -batchmode -nographics
+
+      - name: Run EditMode tests
+        if: steps.package.outputs.editmode == 'true'
+        uses: buildalon/unity-action@v4
+        with:
+          editor-path: ${{ steps.unity-setup.outputs.unity-editor-path }}
+          project-path: ${{ steps.create-unity-project.outputs.project-path }}
+          build-target: ${{ matrix.desktop-target }}
+          log-name: Tests-EditMode
+          args: -batchmode -nographics -runTests -testPlatform EditMode -testResults ${{ steps.package.outputs.results-dir }}/EditMode.xml
+
+      - name: Run PlayMode tests
+        if: ${{ !cancelled() && steps.compile-desktop.outcome == 'success' && steps.package.outputs.playmode == 'true' }}
+        uses: buildalon/unity-action@v4
+        with:
+          editor-path: ${{ steps.unity-setup.outputs.unity-editor-path }}
+          project-path: ${{ steps.create-unity-project.outputs.project-path }}
+          build-target: ${{ matrix.desktop-target }}
+          log-name: Tests-PlayMode
+          args: -batchmode -nographics -runTests -testPlatform PlayMode -testResults ${{ steps.package.outputs.results-dir }}/PlayMode.xml
+
+      - name: Compile for ${{ matrix.extra-target }}
+        if: ${{ !cancelled() && steps.compile-desktop.outcome == 'success' }}
+        uses: buildalon/unity-action@v4
+        with:
+          editor-path: ${{ steps.unity-setup.outputs.unity-editor-path }}
+          project-path: ${{ steps.create-unity-project.outputs.project-path }}
+          build-target: ${{ matrix.extra-target }}
+          log-name: Compile-${{ matrix.extra-target }}
+          args: -quit -batchmode -nographics
+
+      - name: Summarise test results
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $resultsDir = Join-Path $env:GITHUB_WORKSPACE 'TestResults'
+          $files = @(Get-ChildItem $resultsDir -Filter '*.xml' -ErrorAction SilentlyContinue)
+          if ($files.Count -eq 0) {
+            'No test results.' >> $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+          foreach ($file in $files) {
+            [xml]$results = Get-Content $file.FullName -Raw
+            $run = $results.'test-run'
+            "$($file.BaseName): $($run.passed) passed, $($run.failed) failed, $($run.skipped) skipped of $($run.total)" >> $env:GITHUB_STEP_SUMMARY
+            foreach ($case in @($results.SelectNodes("//test-case[@result='Failed']")) | Select-Object -First 25) {
+              $message = $case.SelectSingleNode('failure/message')
+              $firstLine = if ($message) { ($message.InnerText.Trim() -split "`n")[0] } else { '' }
+              "- ``$($case.fullname)``: $firstLine" >> $env:GITHUB_STEP_SUMMARY
+            }
+          }
+
+      - name: Upload logs and test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: unity-${{ matrix.unity-version }}-${{ matrix.os }}
+          path: |
+            ${{ steps.create-unity-project.outputs.project-path }}/Builds/Logs
+            ${{ github.workspace }}/TestResults
+          if-no-files-found: ignore
+          retention-days: 14
+
+  result:
+    name: Unity build result
+    needs: [plan, build]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - name: Report result
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN_RESULT: ${{ needs.plan.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          RUN_UNITY: ${{ needs.plan.outputs.run-unity }}
+          PR_NUMBER: ${{ needs.plan.outputs.pr-number }}
+          PR_SHA: ${{ needs.plan.outputs.ref }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ "$PLAN_RESULT" != "success" ]; then
+            state=failure
+            message="Planning failed, see the Plan job"
+          elif [ "$RUN_UNITY" != "true" ]; then
+            echo "::warning title=Not tested in Unity::Unity builds were skipped for this pull request from a fork. A maintainer must run them by hand."
+            echo "Unity builds were skipped. This pull request comes from a fork, so a maintainer must run them by hand." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          elif [ "$BUILD_RESULT" = "success" ]; then
+            state=success
+            message="All required Unity builds passed"
+          else
+            state=failure
+            message="Unity builds result: $BUILD_RESULT"
+          fi
+
+          echo "$message"
+          echo "$message" >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -n "$PR_NUMBER" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/statuses/$PR_SHA" \
+              -f state="$state" \
+              -f context="Unity build (maintainer run)" \
+              -f description="$message" \
+              -f target_url="$RUN_URL" > /dev/null
+            echo "Posted $state to pull request #$PR_NUMBER"
+          fi
+
+          [ "$state" = "success" ]

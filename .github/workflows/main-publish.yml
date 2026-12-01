@@ -1,99 +1,121 @@
-name: Publish main branch and increment version
+name: Publish release branch and increment version
+
+# Runs when a pull request into release is merged. The PR title selects the release type:
+#   - contains "no-ver"        - tag the version already in package.json, no bump
+#   - contains "major-release" - bump major            (1.x.x  -> 2.0.0)
+#   - contains "minor-release" - bump minor            (1.0.x  -> 1.1.0)
+#   - anything else            - patch release: strip the pre-release suffix (1.0.0-pre.1 -> 1.0.0),
+#                                or bump patch if there is no suffix (1.0.0 -> 1.0.1)
+#
+# After tagging, development is refreshed from release and moved to the next pre-release (1.0.1-pre.1).
+#
+# All commits and tags are pushed by the ui-extensions-bot GitHub App using the org secrets
+# RELEASE_APP_CLIENT_ID and RELEASE_APP_PRIVATE_KEY. No personal access token is involved.
+#
+# pull_request_target runs this file from release with the repository secrets, even when the merged
+# pull request came from a fork. That is safe here because no job checks out or runs the pull
+# request's code. Every checkout reads release or development after the merge.
 
 on:
-  pull_request:
+  pull_request_target:
     types:
       - closed
     branches:
       - release
 
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.pull_request.base.ref }}
+  cancel-in-progress: false
+
 jobs:
-  # Get Version to tag and release the branch, no up-version - [no-ver] included in PR title
+  # Read the version to tag when the PR title contains "no-ver" (no version bump)
   validate-environment:
     if: github.event.pull_request.merged == true && contains(github.event.pull_request.title, 'no-ver')
-    name: Get Version from UPM package
+    name: Get version from UPM package
     uses: ./.github/workflows/getpackageversionfrompackage.yml
     with:
       build-host: ubuntu-latest
+      target-branch: ${{ github.event.pull_request.base.ref }}
 
-  # Perform tagging
-  release-Package-only:
+  release-package-only:
     needs: validate-environment
     name: Release package only, no upversion
     uses: ./.github/workflows/tagrelease.yml
     with:
       build-host: ubuntu-latest
+      target-branch: ${{ github.event.pull_request.base.ref }}
       version: ${{ needs.validate-environment.outputs.packageversion }}
     secrets: inherit
 
-  # Up version the release and publish major release
-  upversion-major-Package:
+  upversion-major-package:
     if: github.event.pull_request.merged == true && contains(github.event.pull_request.title, 'no-ver') == false && contains(github.event.pull_request.title, 'major-release')
-    name: Major Version package and release
+    name: Major version package and release
     uses: ./.github/workflows/upversionandtagrelease.yml
     with:
       build-host: ubuntu-latest
       build-type: major
+      target-branch: ${{ github.event.pull_request.base.ref }}
     secrets: inherit
 
-  # Up version the release and publish minor release
-  upversion-minor-Package:
+  upversion-minor-package:
     if: github.event.pull_request.merged == true && contains(github.event.pull_request.title, 'no-ver') == false && contains(github.event.pull_request.title, 'minor-release')
-    name: Minor Version package and release
+    name: Minor version package and release
     uses: ./.github/workflows/upversionandtagrelease.yml
     with:
       build-host: ubuntu-latest
       build-type: minor
+      target-branch: ${{ github.event.pull_request.base.ref }}
     secrets: inherit
 
-  # Up version the release and publish patch release (default)
-  upversion-patch-Package:
+  # Default path when no release keyword is in the PR title
+  upversion-patch-package:
     if: github.event.pull_request.merged == true && contains(github.event.pull_request.title, 'no-ver') == false && contains(github.event.pull_request.title, 'minor-release') == false && contains(github.event.pull_request.title, 'major-release') == false
-    name: Patch Version package and release
+    name: Patch version package and release
     uses: ./.github/workflows/upversionandtagrelease.yml
     with:
       build-host: ubuntu-latest
       build-type: patch-release
+      target-branch: ${{ github.event.pull_request.base.ref }}
     secrets: inherit
 
-  release-Complete:
-    # Only succeed if no upstream release job actually failed. Skipped siblings
-    # (the build-types that didn't match the PR title) are tolerated; a real
-    # failure makes this job skip so it can no longer report a false "success".
-    if: ${{ !failure() && !cancelled() }}
-    needs: [upversion-major-Package, upversion-minor-Package, upversion-patch-Package, release-Package-only]   
+  release-complete:
+    # Runs only for a merged PR and only if no release job failed. The release jobs that did not
+    # match the PR title are skipped, which is fine. A real failure skips this job so the
+    # development refresh never runs from a half-finished release.
+    if: ${{ github.event.pull_request.merged == true && !failure() && !cancelled() }}
+    needs: [upversion-major-package, upversion-minor-package, upversion-patch-package, release-package-only]
     name: Release complete
     runs-on: ubuntu-latest
     steps:
-      - name: Script Version
-        run: echo "Release done, updating Development"
+      - name: Release done
+        run: echo "Release done, refreshing development"
 
-  # Refresh the development branch with the main publish
+  # Merge the released branch back into development
   refresh-development:
-    # Skip if the release didn't actually complete, so we never refresh
-    # development from a half-finished or failed release.
-    if: ${{ needs.release-Complete.result == 'success' }}
-    needs: [release-Complete]
+    # The !cancelled() matters. Without a status function GitHub adds an implicit success(), which looks at
+    # every upstream job including the skipped release types, and skips this job even though release-complete passed.
+    if: ${{ !cancelled() && needs.release-complete.result == 'success' }}
+    needs: [release-complete]
     name: Refresh development branch
     uses: ./.github/workflows/refreshbranch.yml
     with:
       build-host: ubuntu-latest
       target-branch: development
-      # The branch this release PR merged into (the trigger pins this to the
-      # release branch). Avoids hardcoding a branch name that doesn't exist.
       source-branch: ${{ github.event.pull_request.base.ref }}
     secrets: inherit
 
-  # Up version the development branch ready for future development
+  # Move development to the next pre-release version, no tag
   upversion-development:
-    # Only re-version development once it has been refreshed successfully.
-    if: ${{ needs.refresh-development.result == 'success' }}
+    if: ${{ !cancelled() && needs.refresh-development.result == 'success' }}
     needs: [refresh-development]
-    name: UpVersion the development branch for the next release
+    name: Upversion the development branch for the next release
     uses: ./.github/workflows/upversionandtagrelease.yml
     with:
       build-host: ubuntu-latest
-      build-type: patch
+      build-type: patch-pre
       target-branch: development
       createTag: false
     secrets: inherit

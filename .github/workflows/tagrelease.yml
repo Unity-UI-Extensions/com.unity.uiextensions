@@ -1,106 +1,85 @@
 name: Tag Release
 
+# Tags the head of a branch with v<version> without changing package.json.
+# Called by main-publish for PRs whose title contains "no-ver".
+
 on:
   workflow_call:
     inputs:
       build-host:
         required: true
-        type: string    
+        type: string
       version:
+        description: Version to tag, without the leading v. Must match package.json.
         required: true
         type: string
-
-  # Allows you to run this workflow manually from the Actions tab
-  workflow_dispatch:
-
-concurrency:
-  group: ${{ github.ref }}
-  cancel-in-progress: true
+      target-branch:
+        description: Branch whose head is tagged. Defaults to the triggering ref.
+        required: false
+        type: string
+        default: ${{ github.ref }}
+    secrets:
+      RELEASE_APP_CLIENT_ID:
+        required: true
+      RELEASE_APP_PRIVATE_KEY:
+        required: true
 
 jobs:
   packageRelease:
-    name: Package UPM Project and tag
+    name: Tag UPM package release
     runs-on: ${{ inputs.build-host }}
     steps:
-      - name: Script Version
-        run: |
-          echo "::group::Script Versioning"
-          $scriptVersion = "1.0.2"
-          echo "Build Script Version: $scriptVersion"
-          echo "::endgroup::"
-        shell: pwsh   
-      - name: Validate GIT_PAT
+      - name: Create release App token
+        uses: actions/create-github-app-token@v3
+        id: app-token
+        with:
+          client-id: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
+      - name: Get App bot user id
+        id: bot
+        shell: bash
         env:
-          GIT_PAT: ${{ secrets.GIT_PAT }}
-        shell: pwsh
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:GIT_PAT)) {
-            Write-Error "GIT_PAT secret is empty or not set. Add a valid Personal Access Token to the repository/org secrets and re-run."
-            exit 1
-          }
-          $headers = @{
-            Authorization = "Bearer $env:GIT_PAT"
-            "User-Agent"  = "uiextensions-release-preflight"
-            Accept        = "application/vnd.github+json"
-          }
-          try {
-            $repo = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY" -Headers $headers -ErrorAction Stop
-          }
-          catch {
-            $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { "unknown" }
-            Write-Error "GIT_PAT was rejected by GitHub (HTTP $code). It is likely expired, revoked, or lacks access to $env:GITHUB_REPOSITORY. Regenerate the token and update the GIT_PAT secret. Details: $($_.Exception.Message)"
-            exit 1
-          }
-          if ($null -ne $repo.permissions -and -not $repo.permissions.push) {
-            Write-Error "GIT_PAT authenticated but does not have push access to $env:GITHUB_REPOSITORY. Grant 'repo' (classic PAT) or Contents: read & write (fine-grained PAT)."
-            exit 1
-          }
-          Write-Host "GIT_PAT validated: authenticated with push access to $env:GITHUB_REPOSITORY."
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: echo "id=$(gh api "/users/${APP_SLUG}[bot]" --jq .id)" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.target-branch }}
           fetch-depth: 0
-          submodules: recursive
           clean: true
-          token: ${{ secrets.GIT_PAT }}
-      - uses: actions/setup-node@v6
-      - name: Set Github vars
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Configure git identity
+        shell: bash
+        env:
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          BOT_ID: ${{ steps.bot.outputs.id }}
         run: |
-          if([string]::IsNullOrEmpty('${{ secrets.GIT_USER_NAME }}')){
-            if([string]::IsNullOrEmpty('${{ secrets.GIT_USER_NAME }}')){
-              $gitUser = "action"
-              $gitEmail = "action@github.com"
-            }
-            else {
-              $gitUser = "${GITHUB_ACTOR}"
-              $gitEmail = "$gitUser@users.noreply.github.com"
-            }
-          }
-          else {
-            $gitUser = "${{ secrets.GIT_USER_NAME }}"
-            $gitEmail = "$gitUser@users.noreply.github.com"
-          }
-          git config --global user.email "$gitUser@users.noreply.github.com"
-          git config --global user.name "$gitUser"
-        shell: pwsh     
-      - name: Check if Tag Exists
-        run: |
-          $tagVersion = "${{ inputs.version }}"
-          $tags = git tag
-          echo "Tags found are [$tags], searching for [$tagVersion]"
-          foreach ($tag in $tags)
-          {
-              if($tag.Trim() -eq "$tagVersion")
-              {
-                Write-Error "$tagVersion tag already exists"
-                exit 1
-              }
-          }
+          git config --global user.name "${APP_SLUG}[bot]"
+          git config --global user.email "${BOT_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
+
+      - name: Check if tag exists
         shell: pwsh
+        env:
+          TAG_NAME: v${{ inputs.version }}
+        run: |
+          if (git tag --list $env:TAG_NAME) {
+            Write-Error "$env:TAG_NAME tag already exists"
+            exit 1
+          }
+          Write-Host "$env:TAG_NAME is available"
+
       - name: Create tag and push
-        run: |
-          $tagVersion = "${{ inputs.version }}"
-          # Tag HEAD (the checked-out release commit). pwsh reads env vars as
-          # $env:GITHUB_SHA, not ${GITHUB_SHA} (which is an empty pwsh variable).
-          git tag -fa "v$tagVersion" -m "v$tagVersion Release [skip ci]"
-          git push origin "v$tagVersion" --force
         shell: pwsh
+        env:
+          TAG_NAME: v${{ inputs.version }}
+        run: |
+          git tag -a $env:TAG_NAME -m "$env:TAG_NAME Release [skip ci]"
+          git push origin $env:TAG_NAME
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Failed to push tag $env:TAG_NAME"
+            exit 1
+          }
+          Write-Host "Tagged $(git rev-parse --short HEAD) as $env:TAG_NAME"
