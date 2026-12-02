@@ -214,9 +214,42 @@ jobs:
           fi
           echo "path=$path" >> "$GITHUB_OUTPUT"
 
+      # Every job signs in to the same Unity account, and both package repos share it. Unity refuses
+      # sign-ins when too many arrive close together ("sign-in rate limit reached"). So a failed
+      # activation waits for the limit to clear and tries again, up to three times in all.
       - name: Activate Unity licence
-        uses: buildalon/activate-unity-license@v3
+        id: licence
         if: runner.environment == 'github-hosted'
+        continue-on-error: true
+        uses: buildalon/activate-unity-license@v3
+        with:
+          license: personal
+          username: ${{ secrets.UNITY_USER }}
+          password: ${{ secrets.UNITY_ACC }}
+
+      - name: Wait, then retry Unity licence
+        if: steps.licence.outcome == 'failure'
+        shell: bash
+        run: sleep 90
+
+      - name: Activate Unity licence, second try
+        id: licence-2
+        if: steps.licence.outcome == 'failure'
+        continue-on-error: true
+        uses: buildalon/activate-unity-license@v3
+        with:
+          license: personal
+          username: ${{ secrets.UNITY_USER }}
+          password: ${{ secrets.UNITY_ACC }}
+
+      - name: Wait longer, then retry Unity licence
+        if: steps.licence-2.outcome == 'failure'
+        shell: bash
+        run: sleep 180
+
+      - name: Activate Unity licence, last try
+        if: steps.licence-2.outcome == 'failure'
+        uses: buildalon/activate-unity-license@v3
         with:
           license: personal
           username: ${{ secrets.UNITY_USER }}
