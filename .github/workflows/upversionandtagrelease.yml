@@ -1,4 +1,8 @@
-name: UpVersion Package UPM project and create new tag
+name: UpVersion UPM package and create release tag
+
+# Bumps the version in package.json on a branch, commits and pushes the bump, and optionally tags it.
+# Called by main-publish for the release itself (on release), for the follow-up bump on development,
+# and by development-publish for the pre-release bump on development.
 
 on:
   workflow_call:
@@ -7,205 +11,164 @@ on:
         required: true
         type: string
       build-type:
+        description: |
+          How to change the version in package.json. One of:
+            build         - 1.0.0-pre.1+1  increment build metadata
+            pre-release   - 1.0.0-pre.2    increment the pre-release number
+            patch-release - 1.0.0          strip the pre-release suffix, or bump patch if there is none
+            patch         - 1.0.1          bump patch
+            patch-pre     - 1.0.1-pre.1    bump patch and start a new pre-release
+            minor         - 1.1.0          bump minor
+            major         - 2.0.0          bump major
         required: false
-        default: 'pre-release'    
+        default: pre-release
         type: string
-#        options:
-#        - major
-#        - minor
-#        - patch
-#        - patch-release
-#        - pre-release
-#        - build
       target-branch:
+        description: Branch name to bump and push. Must be a branch name such as release or development.
         required: false
         type: string
         default: ${{ github.ref }}
       createTag:
+        description: Tag the bump commit as v<version> and push the tag.
         required: false
         type: boolean
-        default: true        
-
+        default: true
     outputs:
       packageversion:
-        description: "Returns the version of Unity the UPM package requires"
+        description: The new version written to package.json
         value: ${{ jobs.packageRelease.outputs.packageversion }}
     secrets:
-      GIT_PAT: 
+      RELEASE_APP_CLIENT_ID:
+        required: true
+      RELEASE_APP_PRIVATE_KEY:
         required: true
 
 jobs:
   packageRelease:
-    name: Package UPM Project and tag
+    name: Bump UPM package version and tag
     runs-on: ${{ inputs.build-host }}
     outputs:
-      packageversion: ${{ steps.getpackageversion.outputs.packageversion }}    
+      packageversion: ${{ steps.getpackageversion.outputs.packageversion }}
     steps:
-      - name: Script Version
-        run: |
-          echo "::group::Script Versioning"
-          $scriptVersion = "1.0.2"
-          echo "Build Script Version: $scriptVersion"
-          echo "::endgroup::"
-        shell: pwsh   
-      - name: Validate GIT_PAT
+      - name: Create release App token
+        uses: actions/create-github-app-token@v3
+        id: app-token
+        with:
+          client-id: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
+      - name: Get App bot user id
+        id: bot
+        shell: bash
         env:
-          GIT_PAT: ${{ secrets.GIT_PAT }}
-        shell: pwsh
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:GIT_PAT)) {
-            Write-Error "GIT_PAT secret is empty or not set. Add a valid Personal Access Token to the repository/org secrets and re-run."
-            exit 1
-          }
-          $headers = @{
-            Authorization = "Bearer $env:GIT_PAT"
-            "User-Agent"  = "uiextensions-release-preflight"
-            Accept        = "application/vnd.github+json"
-          }
-          try {
-            $repo = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY" -Headers $headers -ErrorAction Stop
-          }
-          catch {
-            $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { "unknown" }
-            Write-Error "GIT_PAT was rejected by GitHub (HTTP $code). It is likely expired, revoked, or lacks access to $env:GITHUB_REPOSITORY. Regenerate the token and update the GIT_PAT secret. Details: $($_.Exception.Message)"
-            exit 1
-          }
-          if ($null -ne $repo.permissions -and -not $repo.permissions.push) {
-            Write-Error "GIT_PAT authenticated but does not have push access to $env:GITHUB_REPOSITORY. Grant 'repo' (classic PAT) or Contents: read & write (fine-grained PAT)."
-            exit 1
-          }
-          Write-Host "GIT_PAT validated: authenticated with push access to $env:GITHUB_REPOSITORY."
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: echo "id=$(gh api "/users/${APP_SLUG}[bot]" --jq .id)" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.target-branch }}
           fetch-depth: 0
-          submodules: recursive
           clean: true
-          token: ${{ secrets.GIT_PAT }}
-      - uses: actions/setup-node@v6
-      - name: Set Github vars
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Configure git identity
+        shell: bash
+        env:
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          BOT_ID: ${{ steps.bot.outputs.id }}
         run: |
-          if([string]::IsNullOrEmpty('${{ secrets.GIT_USER_NAME }}')){
-            if([string]::IsNullOrEmpty('${{ secrets.GIT_USER_NAME }}')){
-              $gitUser = "action"
-              $gitEmail = "action@github.com"
+          git config --global user.name "${APP_SLUG}[bot]"
+          git config --global user.email "${BOT_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
+
+      - id: getpackageversion
+        name: Bump UPM package version
+        shell: pwsh
+        env:
+          BUILD_TYPE: ${{ inputs.build-type }}
+          TARGET_BRANCH: ${{ inputs.target-branch }}
+        run: |
+          $packageFile = 'package.json'
+          if (-not (Test-Path $packageFile)) {
+            Write-Error "No package.json found at $packageFile"
+            exit 1
+          }
+
+          $content = Get-Content $packageFile -Raw
+          $packageInfo = $content | ConvertFrom-Json
+          $current = [System.Management.Automation.SemanticVersion]$packageInfo.version
+          Write-Host "Current package version: $current"
+
+          $major = $current.Major
+          $minor = $current.Minor
+          $patch = $current.Patch
+          $preLabel = $current.PreReleaseLabel
+          $preNumber = if ($preLabel) { [int]($preLabel -replace '^pre\.', '') } else { 0 }
+          $build = if ($current.BuildLabel) { [int]$current.BuildLabel } else { 0 }
+
+          $semver = [System.Management.Automation.SemanticVersion]
+          switch ($env:BUILD_TYPE) {
+            'build'         { $new = $semver::new($major, $minor, $patch, $preLabel, "$($build + 1)") }
+            'pre-release'   { $new = $semver::new($major, $minor, $patch, "pre.$($preNumber + 1)") }
+            'patch-release' {
+              if ($preLabel) { $new = $semver::new($major, $minor, $patch) }
+              else           { $new = $semver::new($major, $minor, $patch + 1) }
             }
-            else {
-              $gitUser = "${GITHUB_ACTOR}"
-              $gitEmail = "$gitUser@users.noreply.github.com"
+            'patch'         { $new = $semver::new($major, $minor, $patch + 1) }
+            'patch-pre'     { $new = $semver::new($major, $minor, $patch + 1, 'pre.1') }
+            'minor'         { $new = $semver::new($major, $minor + 1, 0) }
+            'major'         { $new = $semver::new($major + 1, 0, 0) }
+            default {
+              Write-Error "Unknown build-type '$env:BUILD_TYPE'"
+              exit 1
+            }
+          }
+
+          $newVersion = $new.ToString()
+          Write-Host "Upgrading package version [$current] to [$newVersion]"
+
+          # Replace only the top-level version field so the rest of package.json keeps its formatting
+          $pattern = [regex]'"version"\s*:\s*"[^"]*"'
+          $updated = $pattern.Replace($content, ('"version": "' + $newVersion + '"'), 1)
+          [System.IO.File]::WriteAllText((Resolve-Path $packageFile).Path, $updated)
+
+          if (git status --porcelain -- $packageFile) {
+            git add $packageFile
+            git commit -m "Auto increment package version to $newVersion [skip ci]"
+            git push origin "HEAD:$env:TARGET_BRANCH"
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "Failed to push version bump to $env:TARGET_BRANCH"
+              exit 1
             }
           }
           else {
-            $gitUser = "${{ secrets.GIT_USER_NAME }}"
-            $gitEmail = "$gitUser@users.noreply.github.com"
+            Write-Host "package.json already at $newVersion, nothing to commit"
           }
-          git config --global user.email "$gitUser@users.noreply.github.com"
-          git config --global user.name "$gitUser"
+
+          "packageversion=$newVersion" >> $env:GITHUB_OUTPUT
+
+      - name: Check if tag exists
+        if: ${{ inputs.createTag == true }}
         shell: pwsh
-      - id: getpackageversion
-        name: Bump UPM Package version
+        env:
+          TAG_NAME: v${{ steps.getpackageversion.outputs.packageversion }}
         run: |
-          function UpdateProjectVersionJSON {
-              param (
-                  [Parameter(Mandatory)]
-                  $type,
-                  $packageFile = 'package.json'
-              )
-              <#
-              Type of build can be one of the following
-              - 'build'         # Build release       - 1.0.0-pre.0+1
-              - 'pre-release'   # Pre-Release - 1.0.0-pre.1
-              - 'patch-release' # Patch release       - 1.0.1 (reset preview version to current patch, no increase)
-              - 'patch'         # Patch release       - 1.0.1
-              - 'minor'         # Minor release       - 1.1.0
-              - 'major'         # Major release       - 2.0.0
-              #>
-
-              if ( -not (Test-Path -Path $packageFile) ) {
-                  Write-Error "Failed to find a valid project manifest at `"$packageFile`""
-                  return $null
-              }
-
-              $packageInfo = (Get-Content $packageFile -Raw) | ConvertFrom-Json
-              Write-Host "Detected Project Version:" $packageInfo.version
-              function IfNull($a, $b, $c) { if ($null -eq $a) { return $b } else { return $c } }
-
-              $packageSemVer = [System.Management.Automation.SemanticVersion]$packageInfo.version
-              $majorVersion = if($null -eq $packageSemVer.Major) {0} else {$packageSemVer.Major}
-              $minorVersion = if($null -eq $packageSemVer.Minor) {0} else {$packageSemVer.Minor}
-              $patchVersion = if($null -eq $packageSemVer.Patch) {0} else {$packageSemVer.Patch}
-              $prereleaseVersion = if($null -eq $packageSemVer.PreReleaseLabel) {0} else {$packageSemVer.PreReleaseLabel.Replace('pre.','')}
-              $buildVersion = if($null -eq $packageSemVer.BuildLabel) {0} else {$packageSemVer.BuildLabel}
-
-              # work out new version
-              switch ($type) {
-                  'build' { 
-                      [int]$buildVersion += 1
-                      $newPackageSemVer = [System.Management.Automation.SemanticVersion]::New($majorVersion, $minorVersion, $patchVersion, "pre." + $prereleaseVersion, $buildVersion)
-                  }    
-                  'pre-release' { 
-                      [int]$prereleaseVersion += 1
-                      $newPackageSemVer = [System.Management.Automation.SemanticVersion]::New($majorVersion, $minorVersion, $patchVersion, "pre." + $prereleaseVersion)
-                  }
-                  'patch-release' { 
-                      $newPackageSemVer = [System.Management.Automation.SemanticVersion]::New($majorVersion, $minorVersion, $patchVersion)
-                  }                  
-                  'patch' { 
-                      [int]$patchVersion += 1 
-                      $newPackageSemVer = [System.Management.Automation.SemanticVersion]::New($majorVersion, $minorVersion, $patchVersion)
-                  }
-                  'minor' { 
-                      [int]$minorVersion += 1 
-                      $newPackageSemVer = [System.Management.Automation.SemanticVersion]::New($majorVersion, $minorVersion, 0)
-                  }
-                  'major' { 
-                      [int]$majorVersion += 1
-                      $newPackageSemVer = [System.Management.Automation.SemanticVersion]::New($majorVersion, 0, 0)
-                  }
-              }
-
-              Write-Host "Upgrading project version [$packageSemVer] to [$newPackageSemVer]"
-
-              # Write out updated package info
-
-              $packageInfo.version = $newPackageSemVer.ToString()
-              $packageInfo | ConvertTo-Json | Set-Content $packageFile
-
-              return $packageInfo.version
-          }
-
-          $packageFile = 'package.json'
-          $result = UpdateProjectVersionJSON("${{ inputs.build-type }}","$packageFile")
-          if([string]::IsNullOrEmpty($result)) {
-            echo "Version patch failed"
+          if (git tag --list $env:TAG_NAME) {
+            Write-Error "$env:TAG_NAME tag already exists"
             exit 1
-          }          
-          git add "$packageFile"
-          git commit -m "Auto increment pre-release version to $result [skip ci]"
-          git push origin
-          echo "packageversion=$result" >> $env:GITHUB_OUTPUT
-        shell: pwsh
-      - name: Check if Tag Exists
-        run: |
-          $tagVersion = '${{steps.getpackageversion.outputs.packageversion }}'
-          $tags = git tag
-          echo "Tags found are [$tags], searching for [$tagVersion]"
-          foreach ($tag in $tags)
-          {
-              if($tag.Trim() -eq "$tagVersion")
-              {
-                Write-Error "$tagVersion tag already exists"
-                exit 1
-              }
           }
-        shell: pwsh
+          Write-Host "$env:TAG_NAME is available"
+
       - name: Publish package tag
-        if: ${{inputs.createTag == true}}
-        run: |
-          $outputVersion = '${{steps.getpackageversion.outputs.packageversion }}'
-          # Tag HEAD (the version-bump commit just pushed). It holds the final
-          # stripped version in package.json. Note: pwsh reads env vars as
-          # $env:GITHUB_SHA, not ${GITHUB_SHA} (which is an empty pwsh variable).
-          git tag -fa "v$outputVersion" -m "v$outputVersion Release"
-          git push origin "v$outputVersion" --force
+        if: ${{ inputs.createTag == true }}
         shell: pwsh
+        env:
+          TAG_NAME: v${{ steps.getpackageversion.outputs.packageversion }}
+        run: |
+          git tag -a $env:TAG_NAME -m "$env:TAG_NAME Release"
+          git push origin $env:TAG_NAME
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Failed to push tag $env:TAG_NAME"
+            exit 1
+          }
+          Write-Host "Tagged $(git rev-parse --short HEAD) as $env:TAG_NAME"

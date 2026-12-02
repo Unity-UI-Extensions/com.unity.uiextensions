@@ -1,4 +1,4 @@
-name: Get the Package version from a UPM Package.json file
+name: Get the package version from a UPM package.json file
 
 on:
   workflow_call:
@@ -6,65 +6,46 @@ on:
       build-host:
         required: true
         type: string
-      version-file-path:
-        description: 'Optional, specify a path to search for the upm package.json file. Use this if validation fails to find a valid package.json file.\n **Note, Version file MUST contain the attribute "Unity" with the full Unity version expected, e.g. "2020.2.3f1"'
-        type: string
+      target-branch:
+        description: Branch to read package.json from. Defaults to the triggering ref.
         required: false
+        type: string
+        default: ${{ github.ref }}
+      version-file-path:
+        description: Optional path to the package.json to read. Defaults to package.json in the repo root.
+        required: false
+        type: string
+        default: package.json
     outputs:
       packageversion:
-        description: "Returns the version of the UPM package"
+        description: The version field of the UPM package
         value: ${{ jobs.get_package_version.outputs.upmpackageversion }}
 
 jobs:
   get_package_version:
-    name: Get required Package version from UPM Package
+    name: Get package version from UPM package
     runs-on: ${{ inputs.build-host }}
     outputs:
       upmpackageversion: ${{ steps.getVersion.outputs.packageversion }}
     steps:
-      - name: Script Version
-        run: |
-          echo "::group::Script Versioning"
-          $scriptVersion = "1.0.0"
-          echo "Build Script Version: $scriptVersion"
-          echo "::endgroup::"
-        shell: pwsh
       - uses: actions/checkout@v7
         with:
-          submodules: recursive
-          clean: true
+          ref: ${{ inputs.target-branch }}
+
       - id: getVersion
-        name: 'Get Package Version Number'
+        name: Read package version
+        shell: bash
+        env:
+          VERSION_FILE: ${{ inputs.version-file-path }}
         run: |
-          echo "::group::Validating input"
-
-          $versionFile = "${{ inputs.version-file-path }}"
-          if([string]::IsNullOrEmpty($versionFile))
-          {
-            echo 'version input was empty, using default'
-            $versionFile = 'package.json'
-          }
-          echo 'Checking for project json at $versionFile'
-
-          if ( -not (Test-Path -Path $versionFile) ) {
-            Write-Error "Failed to find a valid package.json file"
+          if [ ! -f "$VERSION_FILE" ]; then
+            echo "::error::No package.json found at $VERSION_FILE"
             exit 1
-          }
-
-          echo "::endgroup::"
-
-          echo "::group::Package Version UPM check"
-
-          $package_json = Get-Content -Path $versionFile | ConvertFrom-Json
-          $packageVersion = $package_json.version
-
-          if([string]::IsNullOrEmpty($packageVersion)) {
-            Write-Error "Project.json version number does not exist or is empty"
+          fi
+          version=$(jq -r '.version // empty' "$VERSION_FILE")
+          if [ -z "$version" ]; then
+            echo "::error::package.json at $VERSION_FILE has no version"
             exit 1
-          }
-
-          echo "packageversion=$packageVersion" >> $env:GITHUB_OUTPUT
-
-          echo "Detected version is $packageVersion"
-          echo "::endgroup::"
-        shell: pwsh
+          fi
+          echo "Detected package version $version"
+          echo "packageversion=$version" >> "$GITHUB_OUTPUT"

@@ -1,70 +1,96 @@
 name: Refresh branch
 
+# Merges one branch into another and pushes the result. Used after a release to bring
+# the version bump on release back into development.
+
 on:
   workflow_call:
     inputs:
       build-host:
         required: true
-        type: string    
+        type: string
       target-branch:
+        description: Branch that receives the merge, for example development
         required: true
         type: string
       source-branch:
+        description: Branch merged into the target, for example release
         required: true
         type: string
-
-concurrency:
-  group: ${{ github.ref }}
-  cancel-in-progress: true
+    secrets:
+      RELEASE_APP_CLIENT_ID:
+        required: true
+      RELEASE_APP_PRIVATE_KEY:
+        required: true
 
 jobs:
-  packageRelease:
-    name: Refresh ${{ inputs.target-branch }} branch from ${{ inputs.source-branch }} branch
+  refreshBranch:
+    name: Refresh ${{ inputs.target-branch }} from ${{ inputs.source-branch }}
     runs-on: ${{ inputs.build-host }}
     steps:
-      - name: Script Version
-        run: |
-          echo "::group::Script Versioning"
-          $scriptVersion = "1.0.1"
-          echo "Build Script Version: $scriptVersion"
-          echo "::endgroup::"
-        shell: pwsh   
-      - name: Validate GIT_PAT
+      - name: Create release App token
+        uses: actions/create-github-app-token@v3
+        id: app-token
+        with:
+          client-id: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
+      - name: Get App bot user id
+        id: bot
+        shell: bash
         env:
-          GIT_PAT: ${{ secrets.GIT_PAT }}
-        shell: pwsh
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:GIT_PAT)) {
-            Write-Error "GIT_PAT secret is empty or not set. Add a valid Personal Access Token to the repository/org secrets and re-run."
-            exit 1
-          }
-          $headers = @{
-            Authorization = "Bearer $env:GIT_PAT"
-            "User-Agent"  = "uiextensions-release-preflight"
-            Accept        = "application/vnd.github+json"
-          }
-          try {
-            $repo = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY" -Headers $headers -ErrorAction Stop
-          }
-          catch {
-            $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { "unknown" }
-            Write-Error "GIT_PAT was rejected by GitHub (HTTP $code). It is likely expired, revoked, or lacks access to $env:GITHUB_REPOSITORY. Regenerate the token and update the GIT_PAT secret. Details: $($_.Exception.Message)"
-            exit 1
-          }
-          if ($null -ne $repo.permissions -and -not $repo.permissions.push) {
-            Write-Error "GIT_PAT authenticated but does not have push access to $env:GITHUB_REPOSITORY. Grant 'repo' (classic PAT) or Contents: read & write (fine-grained PAT)."
-            exit 1
-          }
-          Write-Host "GIT_PAT validated: authenticated with push access to $env:GITHUB_REPOSITORY."
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: echo "id=$(gh api "/users/${APP_SLUG}[bot]" --jq .id)" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.target-branch }}
+          fetch-depth: 0
           clean: true
-          token: ${{ secrets.GIT_PAT }}
-      - name: Refresh from Source Branch
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Configure git identity
+        shell: bash
+        env:
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          BOT_ID: ${{ steps.bot.outputs.id }}
         run: |
-          git pull origin ${{ inputs.source-branch }}
-          git commit -m "Branch ${{ inputs.target-branch }} updated with changes from ${{ inputs.source-branch }} [skip ci]"
-          git push origin ${{ inputs.target-branch }}
-          echo "Branch ${{ inputs.target-branch }} updated with changes from ${{ inputs.source-branch }}"
-        shell: pwsh
+          git config --global user.name "${APP_SLUG}[bot]"
+          git config --global user.email "${BOT_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
+
+      - name: Merge source branch into target branch
+        shell: bash
+        env:
+          TARGET_BRANCH: ${{ inputs.target-branch }}
+          SOURCE_BRANCH: ${{ inputs.source-branch }}
+        run: |
+          set -euo pipefail
+          git fetch origin "$SOURCE_BRANCH"
+          if ! git merge --no-edit -m "Refresh $TARGET_BRANCH from $SOURCE_BRANCH [skip ci]" FETCH_HEAD; then
+            conflicts=$(git diff --name-only --diff-filter=U)
+            # A release bumps the version on the source branch while the target branch may have bumped
+            # its pre-release number. That conflict is safe to resolve when the source branch changed
+            # nothing else in package.json: keep the target file with the source version. The caller
+            # bumps the version on the target branch next.
+            version_only=false
+            if [ "$conflicts" = "package.json" ]; then
+              base=$(git show :1:package.json | jq -S 'del(.version)')
+              source=$(git show :3:package.json | jq -S 'del(.version)')
+              if [ "$base" = "$source" ]; then version_only=true; fi
+            fi
+            if [ "$version_only" = "true" ]; then
+              version=$(git show :3:package.json | jq -r .version)
+              echo "Only the version line conflicts in package.json. Keeping $TARGET_BRANCH's package.json at version $version."
+              git checkout --ours package.json
+              sed -i -E "0,/\"version\"[[:space:]]*:[[:space:]]*\"[^\"]*\"/s//\"version\": \"$version\"/" package.json
+              git add package.json
+              git commit --no-edit
+            else
+              echo "::error::Merging $SOURCE_BRANCH into $TARGET_BRANCH conflicts in: $conflicts. Merge it by hand, then rerun."
+              git merge --abort
+              exit 1
+            fi
+          fi
+          git push origin "HEAD:$TARGET_BRANCH"
+          echo "Branch $TARGET_BRANCH updated with changes from $SOURCE_BRANCH"
