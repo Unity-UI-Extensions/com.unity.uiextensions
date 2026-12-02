@@ -171,8 +171,10 @@ jobs:
     if: needs.plan.outputs.run-unity == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
-    # Alpha legs are an early warning. They show a failure but do not fail the run.
-    continue-on-error: ${{ matrix.allow-failure == true }}
+    # Alpha and macOS jobs do not fail the run by themselves. The result job then decides: an alpha
+    # failure is a warning, a macOS job with no runner is a warning, and a macOS job that starts and
+    # fails is a failure.
+    continue-on-error: ${{ matrix.allow-failure == true || startsWith(matrix.os, 'macos') }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
@@ -418,42 +420,63 @@ jobs:
             echo "Unity builds were skipped. This pull request comes from a fork, so a maintainer must run them by hand." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           else
-            # Name every Unity job that did not pass, and why
+            # Name every Unity job that did not pass, and why. Each one is one of:
+            #   blocking:     fails the run
+            #   non-blocking: a stream in NON_BLOCKING_STREAMS, such as the alpha
+            #   no-mac:       a macOS job that never got a runner. GitHub often has no free macOS
+            #                 runner, so macOS is best effort. A macOS job that starts and then
+            #                 fails is still blocking.
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" > jobs.json
             jq -r --argjson matrix "$MATRIX" '
               def laststep(f): [.steps[]? | select(f) | .name | select(startswith("Post ") | not)] | last // "an unknown step";
-              ($matrix.include | map(select(."allow-failure") | "Unity \(."unity-version") on \(.os)")) as $nonblocking
+              def jobname: "Unity \(."unity-version") on \(.os)";
+              ($matrix.include | map(select(."allow-failure") | jobname)) as $nonblocking
+              | ($matrix.include | map(select(.os | startswith("macos")) | jobname)) as $mac
               | .jobs[]
               | select(.name | test("^Unity .+ on "))
               | select(.conclusion != null and .conclusion != "success" and .conclusion != "skipped")
-              | (if .conclusion == "cancelled" and ((.steps // []) | length) == 0 then
-                   "never started, because GitHub had no free runner. Re-run the failed jobs."
+              | (.conclusion == "cancelled" and ((.steps // []) | length) == 0) as $nostart
+              | (if $nostart then
+                   "never started, because GitHub had no free runner."
                  elif .conclusion == "cancelled" then
                    "was cancelled during \"\(laststep(.conclusion == "cancelled" or .status == "in_progress"))\"."
                  else
                    "failed at \"\(laststep(.conclusion == "failure"))\"."
                  end) as $why
               | .name as $name
-              | [(if any($nonblocking[]; . == $name) then "warning" else "error" end), $name, $why]
+              | (if any($nonblocking[]; . == $name) then "non-blocking"
+                 elif $nostart and any($mac[]; . == $name) then "no-mac"
+                 else "blocking" end) as $kind
+              | [$kind, $name, $why]
               | @tsv' jobs.json > problems.tsv
 
             if [ -s problems.tsv ]; then
               echo "#### Unity jobs that did not pass" >> "$GITHUB_STEP_SUMMARY"
-              while IFS=$'\t' read -r level name why; do
-                note=""
-                [ "$level" = "warning" ] && note=" (non-blocking)"
-                echo "::$level title=$name::$name $why"
-                echo "- $name$note $why" >> "$GITHUB_STEP_SUMMARY"
+              while IFS=$'\t' read -r kind name why; do
+                case "$kind" in
+                  blocking) level=error; note="" ;;
+                  non-blocking) level=warning; note=" This stream is non-blocking." ;;
+                  no-mac) level=warning; note=" macOS is best effort, so this does not fail the run." ;;
+                esac
+                echo "::$level title=$name::$name $why$note"
+                echo "- $name $why$note" >> "$GITHUB_STEP_SUMMARY"
               done < problems.tsv
             fi
 
-            if [ "$BUILD_RESULT" = "success" ]; then
+            blocking=$(grep -c '^blocking' problems.tsv || true)
+            untested_mac=$(grep -c '^no-mac' problems.tsv || true)
+            if [ "$blocking" -gt 0 ]; then
+              state=failure
+              message="$blocking required Unity jobs did not pass. See the run summary."
+            elif [ "$BUILD_RESULT" != "success" ] && [ ! -s problems.tsv ]; then
+              state=failure
+              message="Unity builds ended as $BUILD_RESULT, but no failed job was found. See the run."
+            else
               state=success
               message="All required Unity builds passed"
-            else
-              state=failure
-              blocking=$(grep -c '^error' problems.tsv || true)
-              message="$blocking required Unity jobs did not pass. See the run summary."
+              if [ "$untested_mac" -gt 0 ]; then
+                message="$message. $untested_mac macOS jobs got no runner and were not tested."
+              fi
             fi
           fi
 
