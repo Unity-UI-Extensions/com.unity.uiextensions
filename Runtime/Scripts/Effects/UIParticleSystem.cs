@@ -307,21 +307,32 @@ namespace UnityEngine.UI.Extensions
 
 
                 float rotation = -particle.rotation * Mathf.Deg2Rad;
-                var lengthScale = pRenderer.lengthScale;
-                if (_useLengthScale)
+                float lengthScale = 1f;
+                float halfLength = size;
+                bool stretchedBillboard = pRenderer != null && pRenderer.renderMode == ParticleSystemRenderMode.Stretch;
+                bool alignToVelocity = _useLengthScale || stretchedBillboard;
+                if (alignToVelocity)
                 {
+                    Vector2 velocity = GetParticleVelocity(particle);
+
                     // rotate towards velocity
-                    var normalizedVelocity = particle.velocity.normalized;
-                    rotation = Mathf.Atan2(normalizedVelocity.y, normalizedVelocity.x);
-                }
-                else
-                {
-                    lengthScale = 1f;
+                    rotation = Mathf.Atan2(velocity.y, velocity.x);
+                    if (pRenderer != null)
+                    {
+                        lengthScale = pRenderer.lengthScale;
+                    }
+                    halfLength = size * lengthScale;
+
+                    if (stretchedBillboard)
+                    {
+                        // Stretched Billboard: length = size * lengthScale + speed * velocityScale
+                        halfLength += velocity.magnitude * pRenderer.velocityScale * 0.5f;
+                    }
                 }
 
                 float rotation90 = rotation + Mathf.PI / 2;
 
-                if (rotation == 0)
+                if (rotation == 0 && !alignToVelocity)
                 {
                     // no rotation
                     corner1.x = position.x - size;
@@ -344,7 +355,7 @@ namespace UnityEngine.UI.Extensions
                 }
                 else
                 {
-                    if (use3dRotation)
+                    if (use3dRotation && !alignToVelocity)
                     {
                         // get particle properties
 #if UNITY_5_5_OR_NEWER
@@ -380,7 +391,7 @@ namespace UnityEngine.UI.Extensions
                     else
                     {
                         // apply rotation
-                        Vector2 right = new Vector2(Mathf.Cos(rotation), Mathf.Sin(rotation)) * size * lengthScale;
+                        Vector2 right = new Vector2(Mathf.Cos(rotation), Mathf.Sin(rotation)) * halfLength;
                         Vector2 up = new Vector2(Mathf.Cos(rotation90), Mathf.Sin(rotation90)) * size;
 
                         _quad[0].position = position - right - up;
@@ -392,6 +403,24 @@ namespace UnityEngine.UI.Extensions
 
                 vh.AddUIVertexQuad(_quad);
             }
+        }
+
+        /// <summary>
+        /// Returns the particle's total velocity (including velocity modules) expressed in the
+        /// same space as the vertex positions, projected onto the UI plane.
+        /// </summary>
+        private Vector2 GetParticleVelocity(ParticleSystem.Particle particle)
+        {
+            Vector3 velocity = particle.totalVelocity;
+            if (mainModule.simulationSpace != ParticleSystemSimulationSpace.Local)
+            {
+                velocity = _transform.InverseTransformVector(velocity);
+            }
+            if (mainModule.scalingMode == ParticleSystemScalingMode.Shape)
+            {
+                velocity /= canvas.scaleFactor;
+            }
+            return velocity;
         }
 
         /// <summary>
